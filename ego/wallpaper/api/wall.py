@@ -70,8 +70,9 @@ class ApiModelView(ListModelMixin, CreateModelMixin, RetrieveModelMixin, Generic
     def _get_random_cached_ids(self, queryset, keyword=None):
         """随机排序缓存 ID 列表，避免分页出现重复数据"""
         classify_id = self.request.query_params.get("classify_id", "0")
+        classify_type = self.request.query_params.get("classify_type", "0")
         subject_id = self.request.query_params.get("subject_id", "0")
-        cache_key = f"walls_rand_ids_{keyword or 'blank'}_c{classify_id}_s{subject_id}"
+        cache_key = f"walls_rand_ids_{keyword or 'blank'}_c{classify_id}_t{classify_type}_s{subject_id}"
         ids = cache.get(cache_key)
         if ids is None:
             ids = list(queryset.order_by("?").values_list("id", flat=True))
@@ -136,10 +137,17 @@ class ApiModelView(ListModelMixin, CreateModelMixin, RetrieveModelMixin, Generic
 
     @action(detail=False, methods=["get"])
     def random_daily(self, request):
-        """每日随机推荐，使用 random.sample 替代 order_by('?') 避免全表扫描"""
-        # detail=False 表示这个动作是针对所有对象的
+        """随机推荐，使用 random.sample 替代 order_by('?') 避免全表扫描，并严格保留抽样顺序"""
+        # 支持 classify_type（经由 self.get_queryset()）及可选 limit / pageSize（默认 12，上限 24）
+        raw_limit = request.query_params.get("limit") or request.query_params.get("pageSize")
+        try:
+            limit = int(raw_limit) if raw_limit is not None else 12
+        except (TypeError, ValueError):
+            limit = 12
+        limit = max(1, min(limit, 24))
 
-        cache_key = f"walls_rand_daily_{datetime.today().strftime('%Y%m%d')}"
+        classify_type = request.query_params.get("classify_type", "0")
+        cache_key = f"walls_rand_daily_{datetime.today().strftime('%Y%m%d')}_t{classify_type}_l{limit}"
         # data = cache.get(cache_key)
         # if data is not None:
         #     return Response(data)
@@ -151,11 +159,12 @@ class ApiModelView(ListModelMixin, CreateModelMixin, RetrieveModelMixin, Generic
         if not id_list:
             return Response([])
 
-        sample_ids = random.sample(id_list, min(12, len(id_list)))
-        random_queryset = queryset.filter(id__in=sample_ids)
+        sample_ids = random.sample(id_list, min(limit, len(id_list)))
+        # 按 sample_ids 顺序重排，避免 SQL IN(...) 返回按主键 id 升序排列导致首屏总偏向早期旧图
+        walls_dict = {w.id: w for w in queryset.filter(id__in=sample_ids)}
+        ordered_walls = [walls_dict[wid] for wid in sample_ids if wid in walls_dict]
 
-        # 缓存序列化后的数据，避免直接缓存 QuerySet
-        serializer = self.get_serializer(random_queryset, many=True)
+        serializer = self.get_serializer(ordered_walls, many=True)
         data = serializer.data
         cache.set(cache_key, data, timeout=10 * 60)  # 缓存10分钟
         return Response(data)

@@ -5,6 +5,8 @@ from pathlib import Path
 import requests
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.utils import timezone
 from PIL import Image
 from rest_framework import status
@@ -77,10 +79,24 @@ class ApiModelView(RetrieveModelMixin, GenericViewSet):
         user = request.user
 
         data = request.data.copy()
-        data.pop("email", None)  # 移除email字段 (不允许更新)
-
         # QueryDict 的值是列表，转成普通 dict 取单值，避免 setattr 写入列表
         data = {k: (v[0] if isinstance(v, list) and len(v) == 1 else v) for k, v in data.items()}
+
+        raw_email = data.pop("email", None)
+        new_email = str(raw_email).strip() if raw_email is not None else ""
+        existing_email = (user.email or "").strip()
+        should_set_email = bool(new_email) and not existing_email
+
+        if should_set_email:
+            try:
+                validate_email(new_email)
+            except ValidationError:
+                return Response({"error": "邮箱格式不正确"}, status=status.HTTP_400_BAD_REQUEST)
+            if User.objects.filter(email__iexact=new_email).exclude(id=user.id).exists():
+                return Response({"error": "该邮箱已被使用"}, status=status.HTTP_400_BAD_REQUEST)
+
+        if "birthday" in data and str(data["birthday"] or "").strip() in ("", "null", "None"):
+            data["birthday"] = None
 
         channel = request.headers.get("Channel") or data.get("channel") or ""
         if channel == "wechat":
@@ -121,6 +137,11 @@ class ApiModelView(RetrieveModelMixin, GenericViewSet):
                 update_fields.append("updated_at")
 
             profile.save(update_fields=update_fields)
+
+            # 仅当用户原本没有邮箱时允许补充写入一次
+            if should_set_email:
+                user.email = new_email
+                user.save(update_fields=["email"])
 
             # 上传新头像且数据库更新成功后，才删除旧的头像文件
             if old_avatar_path and old_avatar_path.exists():
